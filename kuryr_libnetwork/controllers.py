@@ -206,6 +206,22 @@ def _get_subnetpools_by_attrs(**attrs):
     return subnetpools['subnetpools']
 
 
+def _get_subnetpools_of_subnet(pool_name, subnet_id):
+    """The subnetpools made for a subnet, the oldest first.
+
+    Neutron takes any number of subnetpools of one name, so hosts that make
+    the docker network of a subnet at the same time may each create one.
+    Docker on each host keeps the ID of the one it was given, so all of them
+    stay good. They are not merged: a host may have been given any of them.
+    """
+    pools = app.neutron.list_subnetpools(
+        name=pool_name, tags=[subnet_id])['subnetpools']
+    if len(pools) > 1:
+        LOG.info("Subnet %s has %d subnetpools", subnet_id, len(pools))
+    return sorted(pools,
+                  key=lambda p: (p.get('created_at') or '', p['id']))
+
+
 def _get_subnets_by_interface_cidr(neutron_network_id,
                                    interface_cidr):
     iface = ipaddress.ip_interface(str(interface_cidr))
@@ -620,16 +636,13 @@ def _create_kuryr_subnet(pool_cidr, subnet_cidr, pool_id, network_id, gateway):
 def _create_kuryr_subnetpool(pool_cidr, pool_tag, shared):
     pool_name = lib_utils.get_neutron_subnetpool_name(pool_cidr)
 
-    kwargs = {'name': pool_name}
     if pool_tag:
-        kwargs['tags'] = [pool_tag]
-    pools = _get_subnetpools_by_attrs(**kwargs)
-    if len(pools) == 1:
+        pools = _get_subnetpools_of_subnet(pool_name, pool_tag)
+    else:
+        pools = _get_subnetpools_by_attrs(name=pool_name)
+    if pools:
         LOG.info("Subnetpool has already been created")
         return pools[0]
-    elif len(pools) > 1:
-        raise exceptions.KuryrException(
-            "Multiple subnetpools have the same pool name")
 
     cidr = ipaddress.ip_network(str(pool_cidr))
     new_subnetpool = {
@@ -852,23 +865,20 @@ def network_driver_create_network():
             shared = strutils.bool_from_string(generic_options.get(
                 const.NEUTRON_SHARED_OPTION, 'False'))
 
-    def _get_pool_id(pool_name, pool_cidr, pool_tags):
-        pool_id = ''
-        kwargs = {}
-        if pool_tags:
-            kwargs['tags'] = pool_tags
+    def _get_pool_ids(pool_name, pool_cidr, subnet_id):
         if not pool_name and pool_cidr:
             pool_name = lib_utils.get_neutron_subnetpool_name(pool_cidr)
-        if pool_name:
-            kwargs['name'] = pool_name
-            pools = _get_subnetpools_by_attrs(**kwargs)
-            if pools:
-                pool_id = pools[0]['id']
-            else:
-                raise exceptions.KuryrException(
-                    ("Specified pool name({0}) does not "
-                     "exist.").format(pool_name))
-        return pool_id
+        if not pool_name:
+            return []
+        if subnet_id:
+            pools = _get_subnetpools_of_subnet(pool_name, subnet_id)
+        else:
+            pools = _get_subnetpools_by_attrs(name=pool_name)
+        if not pools:
+            raise exceptions.KuryrException(
+                ("Specified pool name({0}) does not "
+                 "exist.").format(pool_name))
+        return [pool['id'] for pool in pools]
 
     def _verify_pool_id(pool_id):
         pools = _get_subnetpools_by_attrs(id=pool_id)
@@ -880,17 +890,21 @@ def network_driver_create_network():
         v4_subnet_id = _get_subnet_by_name(v4_subnet_name)
     if v4_pool_id:
         _verify_pool_id(v4_pool_id)
+        v4_pool_ids = [v4_pool_id]
     else:
-        v4_pool_tags = [v4_subnet_id] if v4_subnet_id else None
-        v4_pool_id = _get_pool_id(v4_pool_name, v4_pool_cidr, v4_pool_tags)
+        v4_pool_ids = _get_pool_ids(v4_pool_name, v4_pool_cidr,
+                                    v4_subnet_id)
+        v4_pool_id = v4_pool_ids[0] if v4_pool_ids else ''
 
     if v6_subnet_name and not v6_subnet_id:
         v6_subnet_id = _get_subnet_by_name(v6_subnet_name)
     if v6_pool_id:
         _verify_pool_id(v6_pool_id)
+        v6_pool_ids = [v6_pool_id]
     else:
-        v6_pool_tags = [v6_subnet_id] if v6_subnet_id else None
-        v6_pool_id = _get_pool_id(v6_pool_name, v6_pool_cidr, v6_pool_tags)
+        v6_pool_ids = _get_pool_ids(v6_pool_name, v6_pool_cidr,
+                                    v6_subnet_id)
+        v6_pool_id = v6_pool_ids[0] if v6_pool_ids else ''
 
     # let the user override the driver default
     if not neutron_uuid and not neutron_name:
@@ -974,15 +988,18 @@ def network_driver_create_network():
     v6_cidr, v6_subnets = _get_existing_neutron_subnets(v6_pool_cidr,
                                                         network_id)
 
-    def _add_tag_for_existing_subnet(subnet, pool_id):
+    def _add_tags_for_existing_subnet(subnet, pool_ids):
         if len(subnet) == 1:
-            _neutron_subnet_add_tag(subnet[0], pool_id)
+            for pool_id in pool_ids:
+                _neutron_subnet_add_tag(subnet[0], pool_id)
 
     # This will add a subnetpool_id(created by kuryr) tag
-    # for existing Neutron subnets.
+    # for existing Neutron subnets. All of them if there are more: docker
+    # asks for addresses with the ID of the pool it was given on this host,
+    # which this request does not name.
     if app.tag_ext:
-        _add_tag_for_existing_subnet(v4_subnets, v4_pool_id)
-        _add_tag_for_existing_subnet(v6_subnets, v6_pool_id)
+        _add_tags_for_existing_subnet(v4_subnets, v4_pool_ids)
+        _add_tags_for_existing_subnet(v6_subnets, v6_pool_ids)
 
     if not v4_subnets and v4_pool_cidr:
         _create_kuryr_subnet(v4_pool_cidr, v4_cidr, v4_pool_id,

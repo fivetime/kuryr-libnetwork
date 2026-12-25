@@ -1,0 +1,8 @@
+---
+fixes:
+  - |
+    Hosts that create the docker network of one Neutron subnet at the same
+    time may each create a subnetpool for it. Creating the network then failed
+    with "Multiple Neutron subnetspool exist", there and on every host that
+    came later. Any of the subnetpools of the subnet is used now, and the
+    subnet is tagged with all of them.
